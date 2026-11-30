@@ -35,6 +35,35 @@ class BotTests(unittest.TestCase):
         self.assertIn('@\u200beveryone', value["content"])
         self.assertIn('<@&123456789012345678>', value["content"])
         self.assertEqual(value["allowed_mentions"], {"parse": [], "roles": ["123456789012345678"]})
+    def test_shibalab_sample_all_days_and_top_role(self):
+        sample = dict(line.split("=", 1) for line in
+                      (FIX.parent.parent / ".env.example").read_text().splitlines()
+                      if line and not line.startswith("#"))
+        env = {k: v.removeprefix("'").removesuffix("'") for k, v in sample.items()}
+        for role in ("", "123456789012345678"):
+            cfg = notice.Config.load({**env, "DISCORD_ROLE_ID": role}, live=False)
+            self.assertEqual(len(cfg.headlines), 25)
+            for day_no in range(1, 26):
+                d = date(2026, 12, day_no)
+                item = notice.Entry("タイトル", "https://example.org/article", "", d, "", "")
+                payload = cfg.payload(item)
+                prefix = [f"<@&{role}>"] if role else []
+                self.assertEqual(payload["content"].splitlines(), prefix + [
+                    cfg.headlines[d.isoformat()], f"🎄ShibaLab Advent Calendar 2026🎄 day{day_no}",
+                    "タイトル", "https://example.org/article",
+                ])
+                self.assertEqual(payload["allowed_mentions"],
+                                 {"parse": [], "roles": [role] if role else []})
+            self.assertEqual(cfg.headlines["2026-12-02"], "12/2(水) 日本人宇宙飛行記念日です")
+
+    def test_invalid_daily_headline_and_fallback(self):
+        for bad in ('[]', '{"2026-12-32":"line"}', '{"2026-12-01":7}',
+                    r'{"2026-12-01":"line\nnext"}'):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "DAILY_HEADLINES_JSON"):
+                setup(self.tmp.name, DAILY_HEADLINES_JSON=bad)
+        cfg = setup(self.tmp.name, DISCORD_PAYLOAD_JSON='{"content":"{{daily_headline}}"}')
+        self.assertEqual(cfg.payload(self.read(cfg, self.at(12)))["content"], "2026-12-01")
+
     def test_rss_date_uses_jst_not_edit_time(self):
         cfg = setup(self.tmp.name, SOURCE_URL="https://example.org/rss.xml")
         e = notice.parse_feed((FIX / "rss.xml").read_bytes(), cfg, self.at(12))

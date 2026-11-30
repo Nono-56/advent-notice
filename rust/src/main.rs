@@ -42,6 +42,7 @@ struct Config {
     year: Option<i32>,
     role: String,
     template: Value,
+    headlines: HashMap<String, String>,
     first: NaiveDate,
     last: NaiveDate,
     zone: Tz,
@@ -163,6 +164,14 @@ impl Config {
             r#"{"content":"📅 {{date}} ｜ {{title}}\n{{url}}"}"#,
         ))
         .map_err(|_| "invalid DISCORD_PAYLOAD_JSON")?;
+        let headlines: HashMap<String, String> =
+            serde_json::from_str(&val("DAILY_HEADLINES_JSON", "{}"))
+                .map_err(|_| "DAILY_HEADLINES_JSON must map dates to strings")?;
+        if headlines.iter().any(|(key, line)| {
+            day(key).is_err() || line.trim().is_empty() || line.contains(['\n', '\r'])
+        }) {
+            return Err("daily headlines require YYYY-MM-DD dates and non-empty single lines".into());
+        }
         let cfg = Self {
             src,
             feed,
@@ -170,6 +179,7 @@ impl Config {
             year,
             role,
             template,
+            headlines,
             first,
             last,
             start,
@@ -344,25 +354,31 @@ fn payload(cfg: &Config, item: &Entry) -> Result<Value> {
             .join(" ")
             .replace('@', "@\u{200b}")
     };
+    let date = item.date.to_string();
+    let mention = if cfg.role.is_empty() {
+        String::new()
+    } else {
+        format!("<@&{}>", cfg.role)
+    };
+    let mention_line = if mention.is_empty() {
+        String::new()
+    } else {
+        format!("{mention}\n")
+    };
     let vals = HashMap::from([
         ("title", clean(&item.title)),
         ("author", clean(&item.author)),
         ("url", item.url.clone()),
-        ("date", item.date.to_string()),
+        ("daily_headline", cfg.headlines.get(&date).cloned().unwrap_or_else(|| date.clone())),
+        ("date", date),
         ("day", item.date.day().to_string()),
         ("published", item.published.clone()),
         ("feed_title", clean(&item.feed_title)),
         ("source_url", cfg.src.to_string()),
         ("feed_url", cfg.feed.to_string()),
         ("role_id", cfg.role.clone()),
-        (
-            "role_mention",
-            if cfg.role.is_empty() {
-                String::new()
-            } else {
-                format!("<@&{}>", cfg.role)
-            },
-        ),
+        ("role_mention", mention),
+        ("role_mention_line", mention_line),
     ]);
     fn render(value: &mut Value, vals: &HashMap<&str, String>) -> Result<()> {
         match value {
@@ -702,6 +718,62 @@ mod tests {
         );
         assert!(p["content"].as_str().unwrap().contains("@\u{200b}everyone"));
     }
+    #[test]
+    fn shibalab_sample_all_days_and_top_role() {
+        let sample: HashMap<_, _> = include_str!("../../.env.example")
+            .lines()
+            .filter(|l| !l.starts_with('#'))
+            .filter_map(|l| l.split_once('='))
+            .map(|(key, val)| (key, val.trim_matches('\'')))
+            .collect();
+        for role in ["", "123456789012345678"] {
+            let c = Config::load(
+                |key| if key == "DISCORD_ROLE_ID" { Some(role.into()) } else {
+                    sample.get(key).map(|value| value.to_string())
+                },
+                false,
+            ).unwrap();
+            assert_eq!(c.headlines.len(), 25);
+            assert_eq!(c.headlines["2026-12-02"], "12/2(水) 日本人宇宙飛行記念日です");
+            for n in 1..=25 {
+                let d = at(&c, 12, 0, n).date_naive();
+                let item = Entry {
+                    title: "タイトル".into(),
+                    url: "https://example.org/article".into(),
+                    author: String::new(),
+                    date: d,
+                    published: String::new(),
+                    feed_title: String::new(),
+                };
+                let p = payload(&c, &item).unwrap();
+                let prefix = if role.is_empty() { String::new() } else { format!("<@&{role}>\n") };
+                assert_eq!(p["content"], format!(
+                    "{prefix}{}\n🎄ShibaLab Advent Calendar 2026🎄 day{n}\nタイトル\nhttps://example.org/article",
+                    c.headlines[&d.to_string()]
+                ));
+                assert_eq!(p["allowed_mentions"],
+                    json!({"parse": [], "roles": if role.is_empty() { vec![] } else { vec![role] }}));
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_daily_headline_and_fallback() {
+        for invalid in [r#"[]"#, r#"{"2026-12-32":"line"}"#, r#"{"2026-12-01":7}"#,
+                        r#"{"2026-12-01":"line\nnext"}"#] {
+            assert!(Config::load(|k| {
+                if k == "DAILY_HEADLINES_JSON" { Some(invalid.into()) } else { settings(k) }
+            }, false).is_err(), "{invalid}");
+        }
+        let c = Config::load(|k| {
+            if k == "DISCORD_PAYLOAD_JSON" {
+                Some(r#"{"content":"{{daily_headline}}"}"#.into())
+            } else { settings(k) }
+        }, false).unwrap();
+        let item = parse_feed(CAL, &c, at(&c, 12, 0, 1), &c.feed).unwrap().unwrap();
+        assert_eq!(payload(&c, &item).unwrap()["content"], "2026-12-01");
+    }
+
     #[test]
     fn rss_uses_local_publication_date() {
         let c = Config::load(

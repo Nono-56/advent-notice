@@ -24,7 +24,7 @@ ROLE = re.compile(r"[0-9]{17,20}")
 DEFAULT = '{"content":"📅 {{date}} ｜ {{title}}\\n{{url}}"}'
 LIMIT = 4 * 1024 * 1024
 VARIABLES = ("title", "url", "author", "date", "day", "published", "feed_title",
-             "source_url", "feed_url", "role_id", "role_mention")
+             "source_url", "feed_url", "role_id", "role_mention", "role_mention_line", "daily_headline")
 
 
 def weburl(value):
@@ -59,6 +59,7 @@ class Config:
     webhook: str
     role: str
     template: dict
+    headlines: dict
     state: Path
     timeout: int
 
@@ -105,8 +106,18 @@ class Config:
             raise ValueError("DISCORD_PAYLOAD_JSON must be valid JSON") from None
         if not isinstance(template, dict):
             raise ValueError("DISCORD_PAYLOAD_JSON must be a JSON object")
+        try:
+            headlines = json.loads(env.get("DAILY_HEADLINES_JSON", "").strip() or "{}")
+            if not isinstance(headlines, dict) or any(
+                date.fromisoformat(k).isoformat() != k or not isinstance(v, str)
+                or not v.strip() or "\r" in v or "\n" in v
+                for k, v in headlines.items()
+            ):
+                raise ValueError
+        except (ValueError, RecursionError):
+            raise ValueError("DAILY_HEADLINES_JSON requires YYYY-MM-DD dates and non-empty single lines") from None
         cfg = cls(source, feed, int(match[1]) if match else None, tz, first, last,
-                  start, send, end, interval, webhook, role, template,
+                  start, send, end, interval, webhook, role, template, headlines,
                   Path(env.get("STATE_DIR", "./state")), timeout)
         cfg.payload(Entry("Sample title", "https://example.com/article", "Author", first,
                           "", "Calendar"))
@@ -114,9 +125,12 @@ class Config:
 
     def payload(self, entry):
         mention = f"<@&{self.role}>" if self.role else ""
-        vals = dict(zip(VARIABLES, (entry.title, entry.url, entry.author, entry.day.isoformat(),
+        day_key = entry.day.isoformat()
+        mention_line = f"{mention}\n" if mention else ""
+        vals = dict(zip(VARIABLES, (entry.title, entry.url, entry.author, day_key,
                                   str(entry.day.day), entry.published, entry.feed_title,
-                                  self.source, self.feed, self.role, mention), strict=True))
+                                  self.source, self.feed, self.role, mention, mention_line,
+                                  self.headlines.get(day_key, day_key)), strict=True))
 
         def render(obj):
             if isinstance(obj, str):

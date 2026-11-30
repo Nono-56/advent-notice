@@ -73,7 +73,8 @@ crontab の例（サーバー側が毎分起動、実際の判定はアプリが
 | `SEND_TIME` | 送信を許可する最初の時刻 | `12:00` |
 | `POLL_INTERVAL_MINUTES` | 開始時刻からの確認間隔（1〜180 分） | `5` |
 | `DISCORD_WEBHOOK_URL` | Discord の HTTPS Webhook URL。秘密情報 | 要設定 |
-| `DISCORD_ROLE_ID` | 許可するメンションのロール ID。空ならメンションなし | 未設定 |
+| `DISCORD_ROLE_ID` | 許可するメンションのロール ID。空ならメンションなし。サンプルでは設定時のみ先頭に表示 | 未設定 |
+| `DAILY_HEADLINES_JSON` | 日付別の1行目を設定するJSON（キーは `YYYY-MM-DD`） | [全25日分のサンプル](.env.example) |
 | `DISCORD_PAYLOAD_JSON` | 通知の JSON。未設定時は日付・タイトル・URL | 下記参照 |
 | `HTTP_TIMEOUT_SECONDS` | リクエストのタイムアウト（1〜30 秒） | `12` |
 | `STATE_DIR` | 状態の保存先 | Compose は `/data` 固定、cron は `./state` |
@@ -84,7 +85,9 @@ crontab の例（サーバー側が毎分起動、実際の判定はアプリが
 DISCORD_PAYLOAD_JSON='{"content":"{{role_mention}} 本日の記事が公開されました！","embeds":[{"title":"{{title}}","url":"{{url}}","description":"執筆：{{author}}\n日付：{{date}}","color":5612800}]}'
 ```
 
-置換可能な値：`{{title}}`、`{{url}}`、`{{author}}`、`{{date}}`、`{{day}}`、`{{published}}`、`{{feed_title}}`、`{{source_url}}`、`{{feed_url}}`、`{{role_id}}`、`{{role_mention}}`。JSON を解析してから置換するので、記事タイトル中の引用符で JSON が壊れません。メンションは設定したロールだけに制限します。実際に通知されるかは Discord 側のロールとチャンネルの権限・通知設定も確認してください。 [Discord Webhook 仕様](https://docs.discord.com/developers/resources/webhook#execute-webhook)
+置換可能な値：`{{title}}`、`{{url}}`、`{{author}}`、`{{date}}`、`{{day}}`、`{{published}}`、`{{feed_title}}`、`{{source_url}}`、`{{feed_url}}`、`{{role_id}}`、`{{role_mention}}`、`{{role_mention_line}}`、`{{daily_headline}}`。JSON を解析してから置換するので、記事タイトル中の引用符で JSON が壊れません。メンションは設定したロールだけに制限します。実際に通知されるかは Discord 側のロールとチャンネルの権限・通知設定も確認してください。 [Discord Webhook 仕様](https://docs.discord.com/developers/resources/webhook#execute-webhook)
+
+ShibaLab の設定例では、ロールメンション（ロール ID を設定した場合のみ）、日替わりの1行目、`🎄ShibaLab Advent Calendar 2026🎄 dayN`、記事タイトル、URL の順に表示します。`{{role_mention_line}}` はロール ID がなければ改行も付けません。`{{daily_headline}}` は記事に対応する日付の文面を使い、該当する設定がなければ `YYYY-MM-DD` に戻ります。別のカレンダーで使う場合はテンプレートと日付別の文面を置き換えてください。
 
 ## 動作確認・復旧
 
