@@ -1,0 +1,16 @@
+services:
+  notice:
+    build: .
+    env_file:
+      - .env
+    environment:
+      STATE_DIR: /data
+    init: true
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    volumes:
+      - notice-state:/data
+volumes:
+  notice-state:

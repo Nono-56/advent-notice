@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom" xmlns:re="http://purl.org/atompub/rank/1.0">
+  <title>ShibaLab &amp; Friends</title>
+  <entry><title>future slot</title><published>2026-12-01T02:59:00Z</published><re:rank>2</re:rank><link href="https://example.com/wrong-day"/></entry>
+  <entry><title>unreleased</title><published>2026-12-01T03:01:00Z</published><re:rank>1</re:rank><link href="https://example.com/future"/></entry>
+  <entry><title><![CDATA[テスト "Qiita" @everyone]]></title><published>2026-11-25T01:00:00Z</published><re:rank>1</re:rank><link rel="self" href="/ignored"/><link rel="alternate" href="https://zenn.dev/example/articles/sample"/><author><name>著者</name></author></entry>
+</feed>

@@ -1,0 +1,4 @@
+<rss version="2.0"><channel><title>Example RSS</title>
+<item><title>Yesterday, edited today</title><link>https://example.com/old</link><pubDate>Sun, 29 Nov 2026 23:00:00 GMT</pubDate><updated>2026-12-01T10:30:00+09:00</updated></item>
+<item><title>Today &amp; useful</title><link>https://example.com/latest</link><pubDate>Mon, 30 Nov 2026 22:00:00 GMT</pubDate></item>
+</channel></rss>
