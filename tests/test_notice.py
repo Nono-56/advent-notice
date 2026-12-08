@@ -102,5 +102,55 @@ class BotTests(unittest.TestCase):
         self.assertFalse(second.reserve(self.at(12)))
         self.assertEqual(notice.tick(self.cfg, second, self.at(12, 5), lambda *_: self.fail()), "sending")
 
+    def test_carryover_sends_previous_slot_and_persists_before_webhook(self):
+        xml = b"""<feed xmlns:a="http://purl.org/atompub/rank/1.0">
+          <entry><a:rank>1</a:rank><title>Late</title>
+          <published>2026-12-02T00:05:00+09:00</published>
+          <link href="https://example.org/late"/></entry></feed>"""
+        def read(cfg, now, target=None):
+            return notice.parse_feed(xml, cfg, now, target=target)
+        def post(cfg, payload):
+            self.assertEqual(self.db.get(D)[0], "sending")
+            self.assertIsNone(self.db.get(date(2026, 12, 2)))
+            self.assertIn("Late", payload["content"])
+            return "sent", 0
+        self.assertEqual(notice.run_scheduled(self.cfg, self.db, self.at(0, day=2), read, post),
+                         [(D, "not-found")])
+        self.assertEqual(notice.run_scheduled(self.cfg, self.db, self.at(0, 5, 2), read, post),
+                         [(D, "sent")])
+        reopened = notice.Journal(self.cfg)
+        self.addCleanup(reopened.db.close)
+        self.assertEqual(notice.run_scheduled(self.cfg, reopened, self.at(0, 10, 2),
+                                             lambda *_: self.fail("must not fetch after sent"), post),
+                         [(D, "sent")])
+
+    def test_today_has_priority_at_cutoff_and_no_older_backfill(self):
+        today = date(2026, 12, 2)
+        def read(cfg, now, target=None):
+            self.assertIsNone(target)
+            return notice.Entry("Today", "https://example.org/today", "", today, "", "")
+        sent = []
+        def post(cfg, payload):
+            sent.append(payload["content"])
+            return "sent", 0
+        self.assertEqual(notice.run_scheduled(self.cfg, self.db, self.at(12, day=2), read, post),
+                         [(today, "sent"), (D, "closed")])
+        self.assertEqual(len(sent), 1)
+        self.assertIn("Today", sent[0])
+        self.assertIsNone(self.db.get(D))
+        self.assertIsNone(notice.carryover_date(self.cfg, self.at(12, 1, 2)))
+        self.assertEqual(notice.carryover_date(self.cfg, self.at(12, day=26)), date(2026, 12, 25))
+        self.assertIsNone(notice.carryover_date(self.cfg, self.at(0, day=27)))
+
+    def test_previous_can_send_on_noon_tick_when_today_is_missing(self):
+        today = date(2026, 12, 2)
+        def read(cfg, now, target=None):
+            if target == D:
+                return notice.Entry("Late", "https://example.org/late", "", D, "", "")
+            return None
+        self.assertEqual(notice.run_scheduled(self.cfg, self.db, self.at(12, day=2),
+                                             read, lambda *_: ("sent", 0)),
+                         [(today, "not-found"), (D, "sent")])
+
 if __name__ == "__main__":
     unittest.main()

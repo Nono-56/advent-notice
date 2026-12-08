@@ -209,6 +209,14 @@ impl Config {
         (self.first..=self.last).contains(&now.date_naive())
             && (self.start..=self.end).contains(&minute(now))
     }
+    fn carryover_date(&self, now: DateTime<Tz>, first_tick: bool) -> Option<NaiveDate> {
+        let previous = now.date_naive().pred_opt()?;
+        let m = minute(now);
+        ((self.first..=self.last).contains(&previous)
+            && m <= self.send
+            && (first_tick || m == self.send || m.is_multiple_of(self.interval)))
+        .then_some(previous)
+    }
     fn scheduled(&self, now: DateTime<Tz>) -> bool {
         let m = minute(now);
         self.in_window(now)
@@ -254,7 +262,17 @@ fn getdate(raw: &str, zone: Tz) -> Option<DateTime<Tz>> {
                 .and_then(|v| zone.from_local_datetime(&v).earliest())
         })
 }
+#[cfg(test)]
 fn parse_feed(body: &str, cfg: &Config, now: DateTime<Tz>, base: &Url) -> Result<Option<Entry>> {
+    parse_for_date(body, cfg, now, now.date_naive(), base)
+}
+fn parse_for_date(
+    body: &str,
+    cfg: &Config,
+    now: DateTime<Tz>,
+    target: NaiveDate,
+    base: &Url,
+) -> Result<Option<Entry>> {
     let doc = roxmltree::Document::parse(body).map_err(|_| "invalid feed XML")?;
     let root = doc.root_element();
     let kind = root.tag_name().name().to_ascii_lowercase();
@@ -290,7 +308,7 @@ fn parse_feed(body: &str, cfg: &Config, now: DateTime<Tz>, base: &Url) -> Result
             _ => published.map(|d| d.date_naive()),
         };
         let Some(slot) = slot else { continue };
-        if slot != now.date_naive() || published.is_some_and(|d| d > now) {
+        if slot != target || published.is_some_and(|d| d > now) {
             continue;
         }
         let href = item
@@ -436,7 +454,7 @@ fn read_response(response: Response, limit: usize) -> Result<String> {
     }
     Ok(String::from_utf8(body)?)
 }
-fn fetch(client: &Client, cfg: &Config, now: DateTime<Tz>) -> Result<Option<Entry>> {
+fn fetch(client: &Client, cfg: &Config, now: DateTime<Tz>, target: NaiveDate) -> Result<Option<Entry>> {
     let response = client
         .get(cfg.feed.clone())
         .header(
@@ -449,7 +467,7 @@ fn fetch(client: &Client, cfg: &Config, now: DateTime<Tz>) -> Result<Option<Entr
         return Err(format!("feed HTTP {}", response.status().as_u16()).into());
     }
     let base = response.url().clone();
-    parse_feed(&read_response(response, MAX)?, cfg, now, &base)
+    parse_for_date(&read_response(response, MAX)?, cfg, now, target, &base)
 }
 #[derive(Default, Serialize, Deserialize)]
 struct State {
@@ -554,18 +572,25 @@ fn deliver(client: &Client, cfg: &Config, data: &Value) -> (&'static str, i64) {
 fn suppressed(state: &State, now: DateTime<Tz>) -> bool {
     !state.status.is_empty() && (state.status != "retry" || state.retry_at > now.timestamp())
 }
+fn blocks_carryover(state: &State) -> bool {
+    matches!(state.status.as_str(), "sent" | "sending" | "uncertain")
+}
 fn tick(
     cfg: &Config,
     journal: &Journal,
     feed: &Client,
     discord: &Client,
     now: DateTime<Tz>,
+    date: NaiveDate,
 ) -> Result<()> {
-    let date = now.date_naive();
-    if suppressed(&journal.read(date)?, now) {
+    let today = now.date_naive();
+    let carryover = date != today;
+    if suppressed(&journal.read(date)?, now)
+        || (carryover && blocks_carryover(&journal.read(today)?))
+    {
         return Ok(());
     }
-    let article = match fetch(feed, cfg, now) {
+    let article = match fetch(feed, cfg, now, date) {
         Ok(v) => v,
         Err(err) => {
             eprintln!("{date} feed-error: {err}");
@@ -576,7 +601,7 @@ fn tick(
         eprintln!("{date} not-found");
         return Ok(());
     };
-    if minute(now) < cfg.send {
+    if !carryover && minute(now) < cfg.send {
         eprintln!("{date} waiting-send-time");
         return Ok(());
     }
@@ -588,7 +613,9 @@ fn tick(
         }
     };
     let _lock = journal.lock()?;
-    if suppressed(&journal.read(date)?, now) {
+    if suppressed(&journal.read(date)?, now)
+        || (carryover && blocks_carryover(&journal.read(today)?))
+    {
         return Ok(());
     }
     journal.write(date, "sending", 0)?;
@@ -610,22 +637,19 @@ fn run() -> Result<()> {
         }
         ("--dry-run", rest) => {
             let cfg = cfg(false)?;
-            let now = match rest {
-                [] => Utc::now().with_timezone(&cfg.zone),
-                [flag, date] if flag == "--date" => cfg
-                    .zone
-                    .from_local_datetime(&day(date)?.and_hms_opt(23, 59, 59).unwrap())
-                    .latest()
-                    .ok_or("local end of date unavailable")?,
+            let now = Utc::now().with_timezone(&cfg.zone);
+            let target = match rest {
+                [] => now.date_naive(),
+                [flag, date] if flag == "--date" => day(date)?,
                 _ => return Err("usage: --dry-run [--date YYYY-MM-DD]".into()),
             };
             let feed = Client::builder()
                 .user_agent(AGENT)
                 .timeout(Duration::from_secs(cfg.timeout))
                 .build()?;
-            let data = match fetch(&feed, &cfg, now)? {
+            let data = match fetch(&feed, &cfg, now, target)? {
                 Some(v) => payload(&cfg, &v)?,
-                None => json!({"status":"no-article", "date":now.date_naive().to_string()}),
+                None => json!({"status":"no-article", "date":target.to_string()}),
             };
             println!("{}", serde_json::to_string_pretty(&data)?);
         }
@@ -655,8 +679,14 @@ fn daemon(cfg: Config) -> Result<()> {
     loop {
         let now = Utc::now().with_timezone(&cfg.zone);
         let slot = now.timestamp().div_euclid(60);
-        if last_slot != Some(slot) && (cfg.scheduled(now) || first && cfg.in_window(now)) {
-            tick(&cfg, &journal, &feed, &discord, now)?;
+        if last_slot != Some(slot) {
+            // On the boundary tick, today's notification has priority.
+            if cfg.scheduled(now) || first && cfg.in_window(now) {
+                tick(&cfg, &journal, &feed, &discord, now, now.date_naive())?;
+            }
+            if let Some(previous) = cfg.carryover_date(now, first) {
+                tick(&cfg, &journal, &feed, &discord, now, previous)?;
+            }
         }
         first = false;
         last_slot = Some(slot);
@@ -814,6 +844,49 @@ mod tests {
         assert!(c.scheduled(at(&c, 23, 59, 25)));
         assert!(!c.scheduled(at(&c, 11, 0, 26)));
     }
+    #[test]
+    fn unfinished_previous_day_uses_midnight_through_send_minute() {
+        let c = Config::load(
+            |k| match k {
+                "POLL_INTERVAL_MINUTES" => Some("7".into()),
+                "SEND_TIME" => Some("12:02".into()),
+                _ => settings(k),
+            },
+            false,
+        ).unwrap();
+        let dec1 = at(&c, 0, 0, 1).date_naive();
+        assert_eq!(c.carryover_date(at(&c, 0, 0, 1), false), None);
+        assert_eq!(c.carryover_date(at(&c, 0, 0, 2), false), Some(dec1));
+        assert_eq!(c.carryover_date(at(&c, 0, 1, 2), false), None);
+        assert_eq!(c.carryover_date(at(&c, 0, 1, 2), true), Some(dec1));
+        assert_eq!(c.carryover_date(at(&c, 12, 2, 2), false), Some(dec1));
+        assert_eq!(c.carryover_date(at(&c, 12, 3, 2), true), None);
+        assert_eq!(c.carryover_date(at(&c, 12, 2, 26), false),
+                   Some(at(&c, 0, 0, 25).date_naive()));
+        assert_eq!(c.carryover_date(at(&c, 0, 0, 27), false), None);
+    }
+
+    #[test]
+    fn late_qiita_entry_uses_previous_slot_and_real_publication_time() {
+        let c = Config::load(settings, false).unwrap();
+        let body = r#"<feed xmlns:a="http://purl.org/atompub/rank/1.0">
+            <entry><a:rank>1</a:rank><title>Late</title>
+            <published>2026-12-02T00:05:00+09:00</published>
+            <link href="https://example.com/late"/></entry></feed>"#;
+        let prev = at(&c, 0, 0, 1).date_naive();
+        assert!(parse_for_date(body, &c, at(&c, 0, 4, 2), prev, &c.feed).unwrap().is_none());
+        assert!(parse_feed(body, &c, at(&c, 0, 5, 2), &c.feed).unwrap().is_none());
+        let item = parse_for_date(body, &c, at(&c, 0, 5, 2), prev, &c.feed).unwrap().unwrap();
+        assert_eq!(item.date, prev);
+        assert_eq!(item.title, "Late");
+        for status in ["sent", "sending", "uncertain"] {
+            assert!(blocks_carryover(&State { status: status.into(), retry_at: 0 }));
+        }
+        for status in ["", "rejected", "retry"] {
+            assert!(!blocks_carryover(&State { status: status.into(), retry_at: 0 }));
+        }
+    }
+
     #[test]
     fn restart_retains_reservation_and_retry_deadline() {
         let state = std::env::temp_dir().join(format!(

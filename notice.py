@@ -195,7 +195,8 @@ def timestamp(raw, zone):
     return parsed.replace(tzinfo=zone) if parsed.tzinfo is None else parsed.astimezone(zone)
 
 
-def parse_feed(body, cfg, now, base_url=None):
+def parse_feed(body, cfg, now, base_url=None, target=None):
+    target = target or now.date()
     root = XML.fromstring(body)
     kind = localname(root.tag).lower()
     if kind not in {"feed", "rss", "rdf"}:
@@ -219,7 +220,7 @@ def parse_feed(body, cfg, now, base_url=None):
         else:
             # Atom updated alone cannot tell a new post from an edit.
             continue
-        if day != now.date() or (published and published > now):
+        if day != target or (published and published > now):
             continue
         link = next((e for e in item if localname(e.tag) == "link"
                      and e.get("rel", "alternate") == "alternate"), None)
@@ -238,7 +239,7 @@ def parse_feed(body, cfg, now, base_url=None):
     return max(found, key=lambda pair: (pair[0], pair[1].url))[1] if found else None
 
 
-def fetch(cfg, now):
+def fetch(cfg, now, target=None):
     req = Request(cfg.feed, headers={
         "User-Agent": "advent-notice/1.0",
         "Accept": "application/atom+xml, application/rss+xml, application/xml, text/xml",
@@ -247,7 +248,7 @@ def fetch(cfg, now):
         data = response.read(LIMIT + 1)
         if len(data) > LIMIT:
             raise ValueError("feed exceeds 4 MiB")
-        return parse_feed(data, cfg, now, response.geturl())
+        return parse_feed(data, cfg, now, response.geturl(), target)
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -291,11 +292,16 @@ class Journal:
         return self.db.execute("SELECT status,retry_at FROM delivery WHERE feed=? AND day=?",
                                (self.feed, day.isoformat())).fetchone()
 
-    def reserve(self, now):
-        return bool(self.db.execute("""INSERT INTO delivery(feed,day,status) VALUES(?,?,'sending')
+    def reserve(self, now, day=None):
+        day = day or now.date()
+        return bool(self.db.execute("""INSERT INTO delivery(feed,day,status)
+            SELECT ?,?,'sending' WHERE NOT EXISTS (
+                SELECT 1 FROM delivery WHERE feed=? AND day=? AND ? != ?
+                AND status IN ('sent','sending','uncertain'))
             ON CONFLICT(feed,day) DO UPDATE SET status='sending',retry_at=0
             WHERE status='retry' AND retry_at <= ?""",
-            (self.feed, now.date().isoformat(), now.timestamp())).rowcount)
+            (self.feed, day.isoformat(), self.feed, now.date().isoformat(),
+             day.isoformat(), now.date().isoformat(), now.timestamp())).rowcount)
 
     def set(self, day, status, retry_at=0):
         self.db.execute("UPDATE delivery SET status=?,retry_at=? WHERE feed=? AND day=?",
@@ -319,14 +325,29 @@ def scheduled(cfg, now):
     return window(cfg, now) and (m in {cfg.send, cfg.end} or (m - cfg.start) % cfg.interval == 0)
 
 
-def tick(cfg, journal, now, read=fetch, post=deliver):
-    state = journal.get(now.date())
+def carryover_date(cfg, now):
+    previous = now.date() - timedelta(days=1)
+    m = minute(now)
+    if cfg.first <= previous <= cfg.last and m <= cfg.send and (m == cfg.send or m % cfg.interval == 0):
+        return previous
+    return None
+
+
+def tick(cfg, journal, now, read=fetch, post=deliver, target=None):
+    today = now.date()
+    target = target or today
+    carryover = target != today
+    if carryover:
+        current = journal.get(today)
+        if current and current[0] in {"sent", "sending", "uncertain"}:
+            return "closed"
+    state = journal.get(target)
     if state and (state[0] != "retry" or now.timestamp() < state[1]):
         return state[0]
-    if not window(cfg, now):
+    if not (target == carryover_date(cfg, now) if carryover else window(cfg, now)):
         return "closed"
     try:
-        article = read(cfg, now)
+        article = read(cfg, now, target) if carryover else read(cfg, now)
     except HTTPError as err:
         LOG.warning("feed HTTP %s", err.code)
         err.close()
@@ -336,22 +357,33 @@ def tick(cfg, journal, now, read=fetch, post=deliver):
         return "feed-error"
     if article is None:
         return "not-found"
-    if minute(now) < cfg.send:
+    if not carryover and minute(now) < cfg.send:
         return "waiting-send-time"
     try:
         payload = cfg.payload(article)
     except ValueError as err:
         LOG.error("Discord template cannot render this article: %s", err)
         return "payload-error"
-    if not journal.reserve(now):
+    if not journal.reserve(now, target):
         return "already-reserved"
     status, delay = post(cfg, payload)
-    journal.set(now.date(), status, now.timestamp() + cfg.timeout + delay if delay else 0)
+    journal.set(target, status, now.timestamp() + cfg.timeout + delay if delay else 0)
     if status in {"uncertain", "rejected"}:
-        LOG.error("delivery %s for %s; not retrying automatically; see README", status, now.date())
+        LOG.error("delivery %s for %s; not retrying automatically; see README", status, target)
     else:
-        LOG.info("delivery %s for %s", status, now.date())
+        LOG.info("delivery %s for %s", status, target)
     return status
+
+
+def run_scheduled(cfg, journal, now, read=fetch, post=deliver):
+    results = []
+    # At the cutoff, today's notification takes precedence over yesterday's.
+    if scheduled(cfg, now):
+        results.append((now.date(), tick(cfg, journal, now, read, post)))
+    previous = carryover_date(cfg, now)
+    if previous is not None:
+        results.append((previous, tick(cfg, journal, now, read, post, target=previous)))
+    return results
 
 
 def main():
@@ -373,19 +405,20 @@ def main():
             print("Configuration OK")
         elif args.dry_run:
             now = datetime.now(cfg.zone)
-            if args.date:
-                now = datetime.combine(args.date, time(23, 59, 59), cfg.zone)
-            article = fetch(cfg, now)
+            target = args.date or now.date()
+            article = fetch(cfg, now, target)
             print(json.dumps(cfg.payload(article) if article else {"status": "no-article",
-                              "date": now.date().isoformat()}, indent=2, ensure_ascii=False))
-        elif args.reset_date or scheduled(cfg, now := datetime.now(cfg.zone)):
+                              "date": target.isoformat()}, indent=2, ensure_ascii=False))
+        elif args.reset_date or scheduled(cfg, now := datetime.now(cfg.zone)) or carryover_date(cfg, now):
             journal = Journal(cfg)
             if args.reset_date:
                 print(f"Rows reset: {journal.reset(args.reset_date)}")
             else:
-                result = tick(cfg, journal, now)
-                LOG.info("%s %s", now.date(), result)
-                return int(result in {"feed-error", "payload-error", "uncertain", "rejected", "sending"})
+                results = run_scheduled(cfg, journal, now)
+                for target, result in results:
+                    LOG.info("%s %s", target, result)
+                return int(any(result in {"feed-error", "payload-error", "uncertain", "rejected", "sending"}
+                               for _, result in results))
     except HTTPError as err:
         LOG.error("feed HTTP %s", err.code)
         return 1
