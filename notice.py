@@ -52,9 +52,7 @@ class Config:
     zone: ZoneInfo
     first: date
     last: date
-    start: int
     send: int
-    end: int
     interval: int
     webhook: str
     role: str
@@ -83,12 +81,10 @@ class Config:
             last = date.fromisoformat(env.get("ACTIVE_END_DATE", ""))
         except ValueError:
             raise ValueError("set ACTIVE_START_DATE and ACTIVE_END_DATE (YYYY-MM-DD)") from None
-        start = clock(env.get("CRON_START_TIME", "11:00"))
         send = clock(env.get("SEND_TIME", "12:00"))
-        end = clock(env.get("CRON_END_TIME", "23:59"))
         interval = int(env.get("POLL_INTERVAL_MINUTES", "5"))
         timeout = int(env.get("HTTP_TIMEOUT_SECONDS", "12"))
-        if not first <= last or not start <= send <= end or not 1 <= interval <= 180 or not 1 <= timeout <= 30:
+        if not first <= last or not 1 <= interval <= 180 or not 1 <= timeout <= 30:
             raise ValueError("invalid date/time window, interval (1–180 min) or timeout (1–30 sec)")
         webhook = env.get("DISCORD_WEBHOOK_URL", "").strip()
         if live or webhook:
@@ -117,7 +113,7 @@ class Config:
         except (ValueError, RecursionError):
             raise ValueError("DAILY_HEADLINES_JSON requires YYYY-MM-DD dates and non-empty single lines") from None
         cfg = cls(source, feed, int(match[1]) if match else None, tz, first, last,
-                  start, send, end, interval, webhook, role, template, headlines,
+                  send, interval, webhook, role, template, headlines,
                   Path(env.get("STATE_DIR", "./state")), timeout)
         cfg.payload(Entry("Sample title", "https://example.com/article", "Author", first,
                           "", "Calendar"))
@@ -239,7 +235,7 @@ def parse_feed(body, cfg, now, base_url=None, target=None):
     return max(found, key=lambda pair: (pair[0], pair[1].url))[1] if found else None
 
 
-def fetch(cfg, now, target=None):
+def fetch_snapshot(cfg):
     req = Request(cfg.feed, headers={
         "User-Agent": "advent-notice/1.0",
         "Accept": "application/atom+xml, application/rss+xml, application/xml, text/xml",
@@ -248,7 +244,12 @@ def fetch(cfg, now, target=None):
         data = response.read(LIMIT + 1)
         if len(data) > LIMIT:
             raise ValueError("feed exceeds 4 MiB")
-        return parse_feed(data, cfg, now, response.geturl(), target)
+        return data, response.geturl()
+
+
+def fetch(cfg, now, target=None):
+    data, base = fetch_snapshot(cfg)
+    return parse_feed(data, cfg, now, base, target)
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -295,13 +296,10 @@ class Journal:
     def reserve(self, now, day=None):
         day = day or now.date()
         return bool(self.db.execute("""INSERT INTO delivery(feed,day,status)
-            SELECT ?,?,'sending' WHERE NOT EXISTS (
-                SELECT 1 FROM delivery WHERE feed=? AND day=? AND ? != ?
-                AND status IN ('sent','sending','uncertain'))
+            VALUES (?,?,'sending')
             ON CONFLICT(feed,day) DO UPDATE SET status='sending',retry_at=0
             WHERE status='retry' AND retry_at <= ?""",
-            (self.feed, day.isoformat(), self.feed, now.date().isoformat(),
-             day.isoformat(), now.date().isoformat(), now.timestamp())).rowcount)
+            (self.feed, day.isoformat(), now.timestamp())).rowcount)
 
     def set(self, day, status, retry_at=0):
         self.db.execute("UPDATE delivery SET status=?,retry_at=? WHERE feed=? AND day=?",
@@ -316,38 +314,41 @@ def minute(now):
     return now.hour * 60 + now.minute
 
 
-def window(cfg, now):
-    return cfg.first <= now.date() <= cfg.last and cfg.start <= minute(now) <= cfg.end
+def eligible_dates(cfg, now):
+    latest = now.date()
+    if minute(now) < cfg.send:
+        if latest <= cfg.first:
+            return
+        latest -= timedelta(days=1)
+    day = min(cfg.last, latest)
+    while day >= cfg.first:
+        yield day
+        if day == cfg.first:
+            break
+        day -= timedelta(days=1)
 
 
 def scheduled(cfg, now):
-    m = minute(now)
-    return window(cfg, now) and (m in {cfg.send, cfg.end} or (m - cfg.start) % cfg.interval == 0)
+    # Use the same cadence day and night, but always check the send minute.
+    return (next(eligible_dates(cfg, now), None) is not None
+            and (minute(now) == cfg.send or minute(now) % cfg.interval == 0))
 
 
-def carryover_date(cfg, now):
-    previous = now.date() - timedelta(days=1)
-    m = minute(now)
-    if cfg.first <= previous <= cfg.last and m <= cfg.send and (m == cfg.send or m % cfg.interval == 0):
-        return previous
-    return None
+def suppressed(state, now):
+    return state and (state[0] != "retry" or now.timestamp() < state[1])
 
 
 def tick(cfg, journal, now, read=fetch, post=deliver, target=None):
-    today = now.date()
-    target = target or today
-    carryover = target != today
-    if carryover:
-        current = journal.get(today)
-        if current and current[0] in {"sent", "sending", "uncertain"}:
-            return "closed"
-    state = journal.get(target)
-    if state and (state[0] != "retry" or now.timestamp() < state[1]):
-        return state[0]
-    if not (target == carryover_date(cfg, now) if carryover else window(cfg, now)):
+    target = target or now.date()
+    if not cfg.first <= target <= min(cfg.last, now.date()):
         return "closed"
+    if target == now.date() and minute(now) < cfg.send:
+        return "waiting-send-time"
+    state = journal.get(target)
+    if suppressed(state, now):
+        return state[0]
     try:
-        article = read(cfg, now, target) if carryover else read(cfg, now)
+        article = read(cfg, now, target)
     except HTTPError as err:
         LOG.warning("feed HTTP %s", err.code)
         err.close()
@@ -357,8 +358,6 @@ def tick(cfg, journal, now, read=fetch, post=deliver, target=None):
         return "feed-error"
     if article is None:
         return "not-found"
-    if not carryover and minute(now) < cfg.send:
-        return "waiting-send-time"
     try:
         payload = cfg.payload(article)
     except ValueError as err:
@@ -375,15 +374,28 @@ def tick(cfg, journal, now, read=fetch, post=deliver, target=None):
     return status
 
 
-def run_scheduled(cfg, journal, now, read=fetch, post=deliver):
-    results = []
-    # At the cutoff, today's notification takes precedence over yesterday's.
-    if scheduled(cfg, now):
-        results.append((now.date(), tick(cfg, journal, now, read, post)))
-    previous = carryover_date(cfg, now)
-    if previous is not None:
-        results.append((previous, tick(cfg, journal, now, read, post, target=previous)))
-    return results
+def run_scheduled(cfg, journal, now, read=None, post=deliver):
+    if not scheduled(cfg, now):
+        return []
+    pending = [day for day in eligible_dates(cfg, now)
+               if not suppressed(journal.get(day), now)]
+    if not pending:
+        return []
+    if read is None:
+        try:
+            data, base = fetch_snapshot(cfg)
+        except HTTPError as err:
+            LOG.warning("feed HTTP %s", err.code)
+            err.close()
+            return [(pending[0], "feed-error")]
+        except (OSError, ValueError) as err:
+            LOG.warning("feed read failed: %s", type(err).__name__)
+            return [(pending[0], "feed-error")]
+
+        def read(config, clock_now, target):
+            return parse_feed(data, config, clock_now, base, target)
+
+    return [(day, tick(cfg, journal, now, read, post, target=day)) for day in pending]
 
 
 def main():
@@ -409,7 +421,7 @@ def main():
             article = fetch(cfg, now, target)
             print(json.dumps(cfg.payload(article) if article else {"status": "no-article",
                               "date": target.isoformat()}, indent=2, ensure_ascii=False))
-        elif args.reset_date or scheduled(cfg, now := datetime.now(cfg.zone)) or carryover_date(cfg, now):
+        elif args.reset_date or scheduled(cfg, now := datetime.now(cfg.zone)):
             journal = Journal(cfg)
             if args.reset_date:
                 print(f"Rows reset: {journal.reset(args.reset_date)}")

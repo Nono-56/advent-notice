@@ -2,6 +2,7 @@ from datetime import date, datetime
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import notice
 
@@ -25,8 +26,8 @@ class BotTests(unittest.TestCase):
         self.addCleanup(self.db.db.close)
     def at(self, hour, minute=0, day=1):
         return datetime(2026, 12, day, hour, minute, tzinfo=self.cfg.zone)
-    def read(self, cfg, now):
-        return notice.parse_feed((FIX / "calendar.atom").read_bytes(), cfg, now)
+    def read(self, cfg, now, target=None):
+        return notice.parse_feed((FIX / "calendar.atom").read_bytes(), cfg, now, target=target)
     def test_rank_future_filter_and_json(self):
         entry = self.read(self.cfg, self.at(12))
         self.assertEqual(entry.url, "https://zenn.dev/example/articles/sample")
@@ -68,14 +69,14 @@ class BotTests(unittest.TestCase):
         cfg = setup(self.tmp.name, SOURCE_URL="https://example.org/rss.xml")
         e = notice.parse_feed((FIX / "rss.xml").read_bytes(), cfg, self.at(12))
         self.assertEqual(e.title, "Today & useful")
-    def test_start_send_end_and_non_aligned_send(self):
+    def test_noon_enrollment_and_non_aligned_send(self):
         c = setup(self.tmp.name, POLL_INTERVAL_MINUTES="7", SEND_TIME="12:02")
-        self.assertFalse(notice.scheduled(c, self.at(10, 59)))
-        self.assertTrue(notice.scheduled(c, self.at(11)))
-        self.assertFalse(notice.scheduled(c, self.at(11, 5)))
+        self.assertFalse(notice.scheduled(c, self.at(11, 54)))
         self.assertTrue(notice.scheduled(c, self.at(12, 2)))
-        self.assertTrue(notice.scheduled(c, self.at(23, 59)))
-        self.assertFalse(notice.scheduled(c, self.at(12, day=26)))
+        self.assertTrue(notice.scheduled(c, self.at(0, day=3)))
+        self.assertEqual(list(notice.eligible_dates(c, self.at(12, 1, 3))),
+                         [date(2026, 12, 2), D])
+        self.assertEqual(len(list(notice.eligible_dates(c, self.at(12, 2, 27)))), 25)
     def test_no_send_until_noon_and_reopen(self):
         events = []
         def post(_cfg, _data):
@@ -102,55 +103,44 @@ class BotTests(unittest.TestCase):
         self.assertFalse(second.reserve(self.at(12)))
         self.assertEqual(notice.tick(self.cfg, second, self.at(12, 5), lambda *_: self.fail()), "sending")
 
-    def test_carryover_sends_previous_slot_and_persists_before_webhook(self):
-        xml = b"""<feed xmlns:a="http://purl.org/atompub/rank/1.0">
-          <entry><a:rank>1</a:rank><title>Late</title>
-          <published>2026-12-02T00:05:00+09:00</published>
-          <link href="https://example.org/late"/></entry></feed>"""
-        def read(cfg, now, target=None):
-            return notice.parse_feed(xml, cfg, now, target=target)
-        def post(cfg, payload):
-            self.assertEqual(self.db.get(D)[0], "sending")
-            self.assertIsNone(self.db.get(date(2026, 12, 2)))
-            self.assertIn("Late", payload["content"])
-            return "sent", 0
-        self.assertEqual(notice.run_scheduled(self.cfg, self.db, self.at(0, day=2), read, post),
-                         [(D, "not-found")])
-        self.assertEqual(notice.run_scheduled(self.cfg, self.db, self.at(0, 5, 2), read, post),
-                         [(D, "sent")])
-        reopened = notice.Journal(self.cfg)
-        self.addCleanup(reopened.db.close)
-        self.assertEqual(notice.run_scheduled(self.cfg, reopened, self.at(0, 10, 2),
-                                             lambda *_: self.fail("must not fetch after sent"), post),
-                         [(D, "sent")])
-
-    def test_today_has_priority_at_cutoff_and_no_older_backfill(self):
-        today = date(2026, 12, 2)
-        def read(cfg, now, target=None):
-            self.assertIsNone(target)
-            return notice.Entry("Today", "https://example.org/today", "", today, "", "")
+    def test_gap_does_not_block_today_and_can_arrive_days_later(self):
+        day2 = date(2026, 12, 2)
+        day3 = date(2026, 12, 3)
         sent = []
         def post(cfg, payload):
             sent.append(payload["content"])
             return "sent", 0
-        self.assertEqual(notice.run_scheduled(self.cfg, self.db, self.at(12, day=2), read, post),
-                         [(today, "sent"), (D, "closed")])
-        self.assertEqual(len(sent), 1)
-        self.assertIn("Today", sent[0])
-        self.assertIsNone(self.db.get(D))
-        self.assertIsNone(notice.carryover_date(self.cfg, self.at(12, 1, 2)))
-        self.assertEqual(notice.carryover_date(self.cfg, self.at(12, day=26)), date(2026, 12, 25))
-        self.assertIsNone(notice.carryover_date(self.cfg, self.at(0, day=27)))
 
-    def test_previous_can_send_on_noon_tick_when_today_is_missing(self):
-        today = date(2026, 12, 2)
-        def read(cfg, now, target=None):
-            if target == D:
-                return notice.Entry("Late", "https://example.org/late", "", D, "", "")
-            return None
-        self.assertEqual(notice.run_scheduled(self.cfg, self.db, self.at(12, day=2),
-                                             read, lambda *_: ("sent", 0)),
-                         [(today, "not-found"), (D, "sent")])
+        def feed(*entries):
+            parts = "".join(
+                f'<entry><a:rank>{i}</a:rank><title>Day {i}</title>'
+                f'<published>{ts}+09:00</published>'
+                f'<link href="https://example.org/{i}"/></entry>'
+                for i, ts in entries
+            )
+            return (f'<feed xmlns:a="http://purl.org/atompub/rank/1.0">{parts}</feed>'.encode(),
+                    "https://example.org/feed")
+
+        with patch.object(notice, "fetch_snapshot", return_value=feed((2, "2026-12-02T07:00:00"))) as fetch:
+            self.assertEqual(notice.run_scheduled(self.cfg, self.db, self.at(11, day=2), post=post),
+                             [(D, "not-found")])
+            self.assertEqual(notice.run_scheduled(self.cfg, self.db, self.at(12, day=2), post=post),
+                             [(day2, "sent"), (D, "not-found")])
+            self.assertEqual(fetch.call_count, 2)
+
+        with patch.object(notice, "fetch_snapshot", return_value=feed(
+            (1, "2026-12-03T13:00:00"), (2, "2026-12-02T07:00:00"),
+            (3, "2026-12-03T11:00:00")
+        )) as fetch:
+            self.assertEqual(notice.run_scheduled(self.cfg, self.db, self.at(13, day=3), post=post),
+                             [(day3, "sent"), (D, "sent")])
+            self.assertEqual(fetch.call_count, 1)
+            reopened = notice.Journal(self.cfg)
+            self.addCleanup(reopened.db.close)
+            self.assertEqual(notice.run_scheduled(self.cfg, reopened, self.at(0, day=4), post=post), [])
+            self.assertEqual(fetch.call_count, 1)
+        self.assertEqual([s.rsplit(" ", 2)[-2:] for s in sent],
+                         [["Day", "2"], ["Day", "3"], ["Day", "1"]])
 
 if __name__ == "__main__":
     unittest.main()

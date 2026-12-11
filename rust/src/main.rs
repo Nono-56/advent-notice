@@ -46,9 +46,7 @@ struct Config {
     first: NaiveDate,
     last: NaiveDate,
     zone: Tz,
-    start: u32,
     send: u32,
-    end: u32,
     interval: u32,
     timeout: u64,
     state: PathBuf,
@@ -116,14 +114,10 @@ impl Config {
         };
         let first = day(&val("ACTIVE_START_DATE", ""))?;
         let last = day(&val("ACTIVE_END_DATE", ""))?;
-        let start = clock(&val("CRON_START_TIME", "11:00"))?;
         let send = clock(&val("SEND_TIME", "12:00"))?;
-        let end = clock(&val("CRON_END_TIME", "23:59"))?;
         let interval: u32 = val("POLL_INTERVAL_MINUTES", "5").parse()?;
         let timeout: u64 = val("HTTP_TIMEOUT_SECONDS", "12").parse()?;
         if first > last
-            || start > send
-            || send > end
             || !(1..=180).contains(&interval)
             || !(1..=30).contains(&timeout)
         {
@@ -182,9 +176,7 @@ impl Config {
             headlines,
             first,
             last,
-            start,
             send,
-            end,
             interval,
             timeout,
             zone: val("APP_TIMEZONE", "Asia/Tokyo")
@@ -205,23 +197,25 @@ impl Config {
         )?;
         Ok(cfg)
     }
-    fn in_window(&self, now: DateTime<Tz>) -> bool {
-        (self.first..=self.last).contains(&now.date_naive())
-            && (self.start..=self.end).contains(&minute(now))
+    fn eligible_dates(&self, now: DateTime<Tz>) -> impl Iterator<Item = NaiveDate> {
+        let latest = if minute(now) >= self.send {
+            Some(now.date_naive())
+        } else {
+            now.date_naive().pred_opt()
+        };
+        let first = self.first;
+        std::iter::successors(latest.map(|day| day.min(self.last)), move |day| {
+            day.pred_opt()
+        })
+        .take_while(move |day| *day >= first)
     }
-    fn carryover_date(&self, now: DateTime<Tz>, first_tick: bool) -> Option<NaiveDate> {
-        let previous = now.date_naive().pred_opt()?;
-        let m = minute(now);
-        ((self.first..=self.last).contains(&previous)
-            && m <= self.send
-            && (first_tick || m == self.send || m.is_multiple_of(self.interval)))
-        .then_some(previous)
-    }
+
     fn scheduled(&self, now: DateTime<Tz>) -> bool {
         let m = minute(now);
-        self.in_window(now)
-            && (m == self.send || m == self.end || (m - self.start).is_multiple_of(self.interval))
+        (m == self.send || m.is_multiple_of(self.interval))
+            && self.eligible_dates(now).next().is_some()
     }
+
 }
 fn minute(now: DateTime<Tz>) -> u32 {
     now.hour() * 60 + now.minute()
@@ -454,7 +448,7 @@ fn read_response(response: Response, limit: usize) -> Result<String> {
     }
     Ok(String::from_utf8(body)?)
 }
-fn fetch(client: &Client, cfg: &Config, now: DateTime<Tz>, target: NaiveDate) -> Result<Option<Entry>> {
+fn fetch_snapshot(client: &Client, cfg: &Config) -> Result<(String, Url)> {
     let response = client
         .get(cfg.feed.clone())
         .header(
@@ -467,7 +461,7 @@ fn fetch(client: &Client, cfg: &Config, now: DateTime<Tz>, target: NaiveDate) ->
         return Err(format!("feed HTTP {}", response.status().as_u16()).into());
     }
     let base = response.url().clone();
-    parse_for_date(&read_response(response, MAX)?, cfg, now, target, &base)
+    Ok((read_response(response, MAX)?, base))
 }
 #[derive(Default, Serialize, Deserialize)]
 struct State {
@@ -572,26 +566,27 @@ fn deliver(client: &Client, cfg: &Config, data: &Value) -> (&'static str, i64) {
 fn suppressed(state: &State, now: DateTime<Tz>) -> bool {
     !state.status.is_empty() && (state.status != "retry" || state.retry_at > now.timestamp())
 }
-fn blocks_carryover(state: &State) -> bool {
-    matches!(state.status.as_str(), "sent" | "sending" | "uncertain")
+fn pending_dates(cfg: &Config, journal: &Journal, now: DateTime<Tz>) -> Result<Vec<NaiveDate>> {
+    let mut pending = Vec::new();
+    for date in cfg.eligible_dates(now) {
+        if !suppressed(&journal.read(date)?, now) {
+            pending.push(date);
+        }
+    }
+    Ok(pending)
 }
+
 fn tick(
     cfg: &Config,
     journal: &Journal,
-    feed: &Client,
     discord: &Client,
     now: DateTime<Tz>,
     date: NaiveDate,
+    body: &str,
+    base: &Url,
 ) -> Result<()> {
-    let today = now.date_naive();
-    let carryover = date != today;
-    if suppressed(&journal.read(date)?, now)
-        || (carryover && blocks_carryover(&journal.read(today)?))
-    {
-        return Ok(());
-    }
-    let article = match fetch(feed, cfg, now, date) {
-        Ok(v) => v,
+    let article = match parse_for_date(body, cfg, now, date, base) {
+        Ok(item) => item,
         Err(err) => {
             eprintln!("{date} feed-error: {err}");
             return Ok(());
@@ -601,10 +596,6 @@ fn tick(
         eprintln!("{date} not-found");
         return Ok(());
     };
-    if !carryover && minute(now) < cfg.send {
-        eprintln!("{date} waiting-send-time");
-        return Ok(());
-    }
     let data = match payload(cfg, &article) {
         Ok(v) => v,
         Err(err) => {
@@ -613,9 +604,7 @@ fn tick(
         }
     };
     let _lock = journal.lock()?;
-    if suppressed(&journal.read(date)?, now)
-        || (carryover && blocks_carryover(&journal.read(today)?))
-    {
+    if suppressed(&journal.read(date)?, now) {
         return Ok(());
     }
     journal.write(date, "sending", 0)?;
@@ -647,7 +636,8 @@ fn run() -> Result<()> {
                 .user_agent(AGENT)
                 .timeout(Duration::from_secs(cfg.timeout))
                 .build()?;
-            let data = match fetch(&feed, &cfg, now, target)? {
+            let (body, base) = fetch_snapshot(&feed, &cfg)?;
+            let data = match parse_for_date(&body, &cfg, now, target, &base)? {
                 Some(v) => payload(&cfg, &v)?,
                 None => json!({"status":"no-article", "date":target.to_string()}),
             };
@@ -679,13 +669,17 @@ fn daemon(cfg: Config) -> Result<()> {
     loop {
         let now = Utc::now().with_timezone(&cfg.zone);
         let slot = now.timestamp().div_euclid(60);
-        if last_slot != Some(slot) {
-            // On the boundary tick, today's notification has priority.
-            if cfg.scheduled(now) || first && cfg.in_window(now) {
-                tick(&cfg, &journal, &feed, &discord, now, now.date_naive())?;
-            }
-            if let Some(previous) = cfg.carryover_date(now, first) {
-                tick(&cfg, &journal, &feed, &discord, now, previous)?;
+        if last_slot != Some(slot) && (first || cfg.scheduled(now)) {
+            let pending = pending_dates(&cfg, &journal, now)?;
+            if !pending.is_empty() {
+                match fetch_snapshot(&feed, &cfg) {
+                    Ok((body, base)) => {
+                        for date in pending {
+                            tick(&cfg, &journal, &discord, now, date, &body, &base)?;
+                        }
+                    }
+                    Err(err) => eprintln!("{} feed-error: {err}", now.date_naive()),
+                }
             }
         }
         first = false;
@@ -827,7 +821,7 @@ mod tests {
         assert!(parse_feed("<html/>", &c, at(&c, 12, 0, 1), &c.feed).is_err());
     }
     #[test]
-    fn schedule_bounds_and_send_time_off_grid() {
+    fn schedule_adds_each_date_at_send_time_and_keeps_all_older_dates() {
         let c = Config::load(
             |k| match k {
                 "POLL_INTERVAL_MINUTES" => Some("7".into()),
@@ -837,33 +831,30 @@ mod tests {
             false,
         )
         .unwrap();
-        assert!(!c.scheduled(at(&c, 10, 59, 1)));
-        assert!(c.scheduled(at(&c, 11, 0, 1)));
-        assert!(!c.scheduled(at(&c, 11, 5, 1)));
+        assert!(!c.scheduled(at(&c, 11, 54, 1)));
         assert!(c.scheduled(at(&c, 12, 2, 1)));
-        assert!(c.scheduled(at(&c, 23, 59, 25)));
-        assert!(!c.scheduled(at(&c, 11, 0, 26)));
+        assert!(c.scheduled(at(&c, 0, 0, 3)));
+        let dec1 = day("2026-12-01").unwrap();
+        let dec2 = day("2026-12-02").unwrap();
+        let dec3 = day("2026-12-03").unwrap();
+        assert_eq!(c.eligible_dates(at(&c, 11, 59, 3)).collect::<Vec<_>>(), [dec2, dec1]);
+        assert_eq!(c.eligible_dates(at(&c, 12, 2, 3)).collect::<Vec<_>>(), [dec3, dec2, dec1]);
+        assert_eq!(c.eligible_dates(at(&c, 12, 2, 27)).count(), 25);
     }
+
     #[test]
-    fn unfinished_previous_day_uses_midnight_through_send_minute() {
-        let c = Config::load(
-            |k| match k {
-                "POLL_INTERVAL_MINUTES" => Some("7".into()),
-                "SEND_TIME" => Some("12:02".into()),
-                _ => settings(k),
-            },
-            false,
-        ).unwrap();
-        let dec1 = at(&c, 0, 0, 1).date_naive();
-        assert_eq!(c.carryover_date(at(&c, 0, 0, 1), false), None);
-        assert_eq!(c.carryover_date(at(&c, 0, 0, 2), false), Some(dec1));
-        assert_eq!(c.carryover_date(at(&c, 0, 1, 2), false), None);
-        assert_eq!(c.carryover_date(at(&c, 0, 1, 2), true), Some(dec1));
-        assert_eq!(c.carryover_date(at(&c, 12, 2, 2), false), Some(dec1));
-        assert_eq!(c.carryover_date(at(&c, 12, 3, 2), true), None);
-        assert_eq!(c.carryover_date(at(&c, 12, 2, 26), false),
-                   Some(at(&c, 0, 0, 25).date_naive()));
-        assert_eq!(c.carryover_date(at(&c, 0, 0, 27), false), None);
+    fn existing_sent_date_does_not_block_unposted_older_dates() {
+        let mut c = Config::load(settings, false).unwrap();
+        c.state = std::env::temp_dir().join(format!("advent-pending-{}", std::process::id()));
+        let journal = Journal::new(&c).unwrap();
+        let dec3 = day("2026-12-03").unwrap();
+        let dec2 = day("2026-12-02").unwrap();
+        let dec1 = day("2026-12-01").unwrap();
+        journal.write(dec3, "sent", 0).unwrap();
+        assert_eq!(pending_dates(&c, &journal, at(&c, 12, 5, 3)).unwrap(), [dec2, dec1]);
+        journal.write(dec2, "uncertain", 0).unwrap();
+        assert_eq!(pending_dates(&c, &journal, at(&c, 0, 5, 4)).unwrap(), [dec1]);
+        std::fs::remove_dir_all(&c.state).unwrap();
     }
 
     #[test]
@@ -879,12 +870,6 @@ mod tests {
         let item = parse_for_date(body, &c, at(&c, 0, 5, 2), prev, &c.feed).unwrap().unwrap();
         assert_eq!(item.date, prev);
         assert_eq!(item.title, "Late");
-        for status in ["sent", "sending", "uncertain"] {
-            assert!(blocks_carryover(&State { status: status.into(), retry_at: 0 }));
-        }
-        for status in ["", "rejected", "retry"] {
-            assert!(!blocks_carryover(&State { status: status.into(), retry_at: 0 }));
-        }
     }
 
     #[test]
