@@ -19,6 +19,11 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 LOG = logging.getLogger("advent-notice")
 QIITA = re.compile(r"/advent-calendar/(\d{4})/[^/]+(?:/feed(?:\.atom)?)?/?")
+QIITA_ITEM = "tag:qiita.com,2012:Public::AdventCalendar::CalendarItem/"
+QIITA_STORE = re.compile(
+    r'<script\b[^>]*\bdata-js-react-on-rails-store="AppStoreWithReactOnRails"[^>]*>(.*?)</script\s*>',
+    re.DOTALL,
+)
 TOKEN = re.compile(r"\{\{\s*(\w+)\s*\}\}")
 ROLE = re.compile(r"[0-9]{17,20}")
 DEFAULT = '{"content":"📅 {{date}} ｜ {{title}}\\n{{url}}"}'
@@ -191,7 +196,7 @@ def timestamp(raw, zone):
     return parsed.replace(tzinfo=zone) if parsed.tzinfo is None else parsed.astimezone(zone)
 
 
-def parse_feed(body, cfg, now, base_url=None, target=None):
+def parse_feed(body, cfg, now, base_url=None, target=None, slots=None):
     target = target or now.date()
     root = XML.fromstring(body)
     kind = localname(root.tag).lower()
@@ -207,17 +212,6 @@ def parse_feed(body, cfg, now, base_url=None, target=None):
         raw = value(item, "published") or value(item, "pubDate") or value(item, "date")
         published = timestamp(raw, cfg.zone) if raw else None
         rank = item.findtext("{http://purl.org/atompub/rank/1.0}rank", "").strip()
-        if cfg.qiita_year and rank:
-            if not rank.isdecimal() or not 1 <= int(rank) <= 25:
-                continue
-            day = date(cfg.qiita_year, 12, int(rank))
-        elif published:
-            day = published.date()
-        else:
-            # Atom updated alone cannot tell a new post from an edit.
-            continue
-        if day != target or (published and published > now):
-            continue
         link = next((e for e in item if localname(e.tag) == "link"
                      and e.get("rel", "alternate") == "alternate"), None)
         if link is None:
@@ -226,6 +220,17 @@ def parse_feed(body, cfg, now, base_url=None, target=None):
         title = value(item, "title")
         if not weburl(url) or not title or not (link.get("href") or (link.text or "").strip()):
             continue
+        if cfg.qiita_year and rank:
+            if not rank.isdecimal() or not 1 <= int(rank) <= 25:
+                continue
+            day = date(cfg.qiita_year, 12, int(rank))
+        elif cfg.qiita_year and value(item, "id").startswith(QIITA_ITEM):
+            # Native Qiita feeds can omit rank and put a late post on the wrong day.
+            day = (slots or {}).get(url)
+        else:
+            day = published.date() if published else None
+        if day != target or (published and published > now):
+            continue
         author_el = child(item, "author")
         author = value(author_el, "name") if author_el is not None else ""
         author = author or value(item, "author") or value(item, "creator")
@@ -233,6 +238,42 @@ def parse_feed(body, cfg, now, base_url=None, target=None):
                       Entry(title, url, author, day, raw, feed_title)))
     # One message per date. When several are eligible, choose latest publication.
     return max(found, key=lambda pair: (pair[0], pair[1].url))[1] if found else None
+
+
+def qiita_slots(html, year):
+    match = QIITA_STORE.search(html)
+    if not match:
+        raise ValueError("Qiita slot data missing")
+    data = json.loads(match[1])
+    try:
+        tables = data["adventCalendars"]["tableAdventCalendars"]
+        if not isinstance(tables, list) or not tables:
+            raise ValueError("Qiita calendar tables missing")
+        slots = {}
+        for table in tables:
+            for item in table["items"]:
+                url, day = item.get("url"), item.get("day")
+                if (item.get("isRevealed") is not True or not isinstance(url, str)
+                        or not weburl(url) or type(day) is not int or not 1 <= day <= 25):
+                    continue
+                slot = date(year, 12, day)
+                slots[url] = slot if url not in slots or slots[url] == slot else None
+        return slots
+    except (KeyError, TypeError, AttributeError) as exc:
+        raise ValueError("invalid Qiita slot data") from exc
+
+
+def fetch_slots(cfg, data):
+    if not cfg.qiita_year or QIITA_ITEM.encode() not in data:
+        return {}
+    u = urlsplit(cfg.source)
+    path = re.sub(r"/feed(?:\.atom)?/?$", "", u.path)
+    req = Request(u._replace(path=path, fragment="").geturl(), headers={"User-Agent": "advent-notice/1.0"})
+    with urlopen(req, timeout=cfg.timeout) as response:
+        html = response.read(LIMIT + 1)
+    if len(html) > LIMIT:
+        raise ValueError("Qiita page exceeds 4 MiB")
+    return qiita_slots(html.decode("utf-8"), cfg.qiita_year)
 
 
 def fetch_snapshot(cfg):
@@ -249,7 +290,7 @@ def fetch_snapshot(cfg):
 
 def fetch(cfg, now, target=None):
     data, base = fetch_snapshot(cfg)
-    return parse_feed(data, cfg, now, base, target)
+    return parse_feed(data, cfg, now, base, target, fetch_slots(cfg, data))
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -384,6 +425,7 @@ def run_scheduled(cfg, journal, now, read=None, post=deliver):
     if read is None:
         try:
             data, base = fetch_snapshot(cfg)
+            slots = fetch_slots(cfg, data)
         except HTTPError as err:
             LOG.warning("feed HTTP %s", err.code)
             err.close()
@@ -393,7 +435,7 @@ def run_scheduled(cfg, journal, now, read=None, post=deliver):
             return [(pending[0], "feed-error")]
 
         def read(config, clock_now, target):
-            return parse_feed(data, config, clock_now, base, target)
+            return parse_feed(data, config, clock_now, base, target, slots)
 
     return [(day, tick(cfg, journal, now, read, post, target=day)) for day in pending]
 

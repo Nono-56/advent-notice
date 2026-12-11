@@ -103,6 +103,19 @@ class BotTests(unittest.TestCase):
         self.assertFalse(second.reserve(self.at(12)))
         self.assertEqual(notice.tick(self.cfg, second, self.at(12, 5), lambda *_: self.fail()), "sending")
 
+    def test_native_qiita_rankless_feed_uses_calendar_slots(self):
+        html = (FIX / "qiita-slots.html").read_text()
+        atom = (FIX / "qiita-rankless.atom").read_bytes()
+        now = self.at(12, day=12)
+        dec11 = date(2026, 12, 11)
+        dec12 = now.date()
+        slots = notice.qiita_slots(html, 2026)
+        self.assertIsNone(notice.parse_feed(atom, self.cfg, now, target=dec11))
+        self.assertEqual(notice.parse_feed(atom, self.cfg, now, target=dec11, slots=slots).title,
+                         "Late day 11")
+        self.assertEqual(notice.parse_feed(atom, self.cfg, now, target=dec12, slots=slots).title,
+                         "Day 12")
+
     def test_gap_does_not_block_today_and_can_arrive_days_later(self):
         day2 = date(2026, 12, 2)
         day3 = date(2026, 12, 3)

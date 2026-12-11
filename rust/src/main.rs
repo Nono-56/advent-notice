@@ -30,6 +30,10 @@ static QIITA: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^/advent-calendar/(\d{4})/[^/]+(?:/feed(?:\.atom)?)?/?$").unwrap()
 });
 static FEED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"/feed(?:\.atom)?/?$").unwrap());
+const QIITA_ITEM: &str = "tag:qiita.com,2012:Public::AdventCalendar::CalendarItem/";
+static QIITA_STORE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?s)<script\b[^>]*\bdata-js-react-on-rails-store="AppStoreWithReactOnRails"[^>]*>(.*?)</script\s*>"#).unwrap()
+});
 static HOOK: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^/api/(?:v\d+/)?webhooks/\d+/[A-Za-z0-9_-]+/?$").unwrap());
 static ROLE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[0-9]{17,20}$").unwrap());
@@ -258,7 +262,7 @@ fn getdate(raw: &str, zone: Tz) -> Option<DateTime<Tz>> {
 }
 #[cfg(test)]
 fn parse_feed(body: &str, cfg: &Config, now: DateTime<Tz>, base: &Url) -> Result<Option<Entry>> {
-    parse_for_date(body, cfg, now, now.date_naive(), base)
+    parse_for_date(body, cfg, now, now.date_naive(), base, &HashMap::new())
 }
 fn parse_for_date(
     body: &str,
@@ -266,6 +270,7 @@ fn parse_for_date(
     now: DateTime<Tz>,
     target: NaiveDate,
     base: &Url,
+    slots: &HashMap<String, Option<NaiveDate>>,
 ) -> Result<Option<Entry>> {
     let doc = roxmltree::Document::parse(body).map_err(|_| "invalid feed XML")?;
     let root = doc.root_element();
@@ -293,18 +298,6 @@ fn parse_for_date(
             .and_then(|n| n.text())
             .map(str::trim)
             .filter(|s| !s.is_empty());
-        let slot = match (cfg.year, rank) {
-            (Some(y), Some(d)) => d
-                .parse::<u32>()
-                .ok()
-                .filter(|d| (1..=25).contains(d))
-                .and_then(|d| NaiveDate::from_ymd_opt(y, 12, d)),
-            _ => published.map(|d| d.date_naive()),
-        };
-        let Some(slot) = slot else { continue };
-        if slot != target || published.is_some_and(|d| d > now) {
-            continue;
-        }
         let href = item
             .children()
             .find(|n| {
@@ -325,6 +318,20 @@ fn parse_for_date(
         else {
             continue;
         };
+        let slot = match (cfg.year, rank) {
+            (Some(y), Some(d)) => d
+                .parse::<u32>()
+                .ok()
+                .filter(|d| (1..=25).contains(d))
+                .and_then(|d| NaiveDate::from_ymd_opt(y, 12, d)),
+            (Some(_), None) if txt(item, "id").starts_with(QIITA_ITEM) => {
+                slots.get(&url).copied().flatten()
+            }
+            _ => published.map(|d| d.date_naive()),
+        };
+        if slot != Some(target) || published.is_some_and(|d| d > now) {
+            continue;
+        }
         let title = txt(item, "title");
         if title.is_empty() {
             continue;
@@ -350,7 +357,7 @@ fn parse_for_date(
                     title,
                     url,
                     author,
-                    date: slot,
+                    date: target,
                     published: raw,
                     feed_title: feed_title.clone(),
                 },
@@ -448,7 +455,42 @@ fn read_response(response: Response, limit: usize) -> Result<String> {
     }
     Ok(String::from_utf8(body)?)
 }
-fn fetch_snapshot(client: &Client, cfg: &Config) -> Result<(String, Url)> {
+type QiitaSlots = HashMap<String, Option<NaiveDate>>;
+
+fn qiita_slots(html: &str, year: i32) -> Result<QiitaSlots> {
+    let captures = QIITA_STORE.captures(html).ok_or("Qiita slot data missing")?;
+    let store: Value = serde_json::from_str(&captures[1]).map_err(|_| "invalid Qiita slot data")?;
+    let tables = store["adventCalendars"]["tableAdventCalendars"]
+        .as_array().filter(|tables| !tables.is_empty()).ok_or("Qiita calendar tables missing")?;
+    let mut slots = QiitaSlots::new();
+    for table in tables {
+        let items = table["items"].as_array().ok_or("invalid Qiita calendar items")?;
+        for item in items {
+            if item["isRevealed"].as_bool() != Some(true) {
+                continue;
+            }
+            let Some(url) = item["url"].as_str().and_then(|url| web(url).ok()) else { continue };
+            let Some(day) = item["day"].as_u64().filter(|d| (1..=25).contains(d)) else { continue };
+            let slot = NaiveDate::from_ymd_opt(year, 12, day as u32);
+            slots.entry(url.to_string()).and_modify(|prev| {
+                if *prev != slot { *prev = None; }
+            }).or_insert(slot);
+        }
+    }
+    Ok(slots)
+}
+
+struct FeedSnapshot {
+    body: String,
+    base: Url,
+    slots: QiitaSlots,
+}
+impl FeedSnapshot {
+    fn article(&self, cfg: &Config, now: DateTime<Tz>, target: NaiveDate) -> Result<Option<Entry>> {
+        parse_for_date(&self.body, cfg, now, target, &self.base, &self.slots)
+    }
+}
+fn fetch_snapshot(client: &Client, cfg: &Config) -> Result<FeedSnapshot> {
     let response = client
         .get(cfg.feed.clone())
         .header(
@@ -461,7 +503,22 @@ fn fetch_snapshot(client: &Client, cfg: &Config) -> Result<(String, Url)> {
         return Err(format!("feed HTTP {}", response.status().as_u16()).into());
     }
     let base = response.url().clone();
-    Ok((read_response(response, MAX)?, base))
+    let body = read_response(response, MAX)?;
+    let slots = match cfg.year {
+        Some(year) if body.contains(QIITA_ITEM) => {
+            let mut calendar = cfg.src.clone();
+            let path = FEED.replace(calendar.path(), "").into_owned();
+            calendar.set_path(&path);
+            calendar.set_fragment(None);
+            let page = client.get(calendar).send().map_err(|_| "Qiita calendar request failed")?;
+            if !page.status().is_success() {
+                return Err(format!("Qiita calendar HTTP {}", page.status().as_u16()).into());
+            }
+            qiita_slots(&read_response(page, MAX)?, year)?
+        }
+        _ => QiitaSlots::new(),
+    };
+    Ok(FeedSnapshot { body, base, slots })
 }
 #[derive(Default, Serialize, Deserialize)]
 struct State {
@@ -582,10 +639,9 @@ fn tick(
     discord: &Client,
     now: DateTime<Tz>,
     date: NaiveDate,
-    body: &str,
-    base: &Url,
+    snapshot: &FeedSnapshot,
 ) -> Result<()> {
-    let article = match parse_for_date(body, cfg, now, date, base) {
+    let article = match snapshot.article(cfg, now, date) {
         Ok(item) => item,
         Err(err) => {
             eprintln!("{date} feed-error: {err}");
@@ -636,8 +692,8 @@ fn run() -> Result<()> {
                 .user_agent(AGENT)
                 .timeout(Duration::from_secs(cfg.timeout))
                 .build()?;
-            let (body, base) = fetch_snapshot(&feed, &cfg)?;
-            let data = match parse_for_date(&body, &cfg, now, target, &base)? {
+            let snapshot = fetch_snapshot(&feed, &cfg)?;
+            let data = match snapshot.article(&cfg, now, target)? {
                 Some(v) => payload(&cfg, &v)?,
                 None => json!({"status":"no-article", "date":target.to_string()}),
             };
@@ -673,9 +729,9 @@ fn daemon(cfg: Config) -> Result<()> {
             let pending = pending_dates(&cfg, &journal, now)?;
             if !pending.is_empty() {
                 match fetch_snapshot(&feed, &cfg) {
-                    Ok((body, base)) => {
+                    Ok(snapshot) => {
                         for date in pending {
-                            tick(&cfg, &journal, &discord, now, date, &body, &base)?;
+                            tick(&cfg, &journal, &discord, now, date, &snapshot)?;
                         }
                     }
                     Err(err) => eprintln!("{} feed-error: {err}", now.date_naive()),
@@ -858,6 +914,21 @@ mod tests {
     }
 
     #[test]
+    fn native_qiita_rankless_feed_uses_calendar_slots() {
+        let cfg = Config::load(settings, false).unwrap();
+        let body = include_str!("../../tests/fixtures/qiita-rankless.atom");
+        let html = include_str!("../../tests/fixtures/qiita-slots.html");
+        let slots = qiita_slots(html, 2026).unwrap();
+        let now = at(&cfg, 12, 0, 12);
+        let dec11 = day("2026-12-11").unwrap();
+        assert!(parse_for_date(body, &cfg, now, dec11, &cfg.feed, &HashMap::new()).unwrap().is_none());
+        assert_eq!(parse_for_date(body, &cfg, now, dec11, &cfg.feed, &slots).unwrap().unwrap().title,
+                   "Late day 11");
+        assert_eq!(parse_for_date(body, &cfg, now, now.date_naive(), &cfg.feed, &slots)
+                   .unwrap().unwrap().title, "Day 12");
+    }
+
+    #[test]
     fn late_qiita_entry_uses_previous_slot_and_real_publication_time() {
         let c = Config::load(settings, false).unwrap();
         let body = r#"<feed xmlns:a="http://purl.org/atompub/rank/1.0">
@@ -865,9 +936,9 @@ mod tests {
             <published>2026-12-02T00:05:00+09:00</published>
             <link href="https://example.com/late"/></entry></feed>"#;
         let prev = at(&c, 0, 0, 1).date_naive();
-        assert!(parse_for_date(body, &c, at(&c, 0, 4, 2), prev, &c.feed).unwrap().is_none());
+        assert!(parse_for_date(body, &c, at(&c, 0, 4, 2), prev, &c.feed, &HashMap::new()).unwrap().is_none());
         assert!(parse_feed(body, &c, at(&c, 0, 5, 2), &c.feed).unwrap().is_none());
-        let item = parse_for_date(body, &c, at(&c, 0, 5, 2), prev, &c.feed).unwrap().unwrap();
+        let item = parse_for_date(body, &c, at(&c, 0, 5, 2), prev, &c.feed, &HashMap::new()).unwrap().unwrap();
         assert_eq!(item.date, prev);
         assert_eq!(item.title, "Late");
     }

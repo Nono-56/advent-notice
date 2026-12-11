@@ -1,0 +1,8 @@
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <entry><id>tag:qiita.com,2012:Public::AdventCalendar::CalendarItem/11</id>
+    <title>Late day 11</title><published>2026-12-12T00:24:00+09:00</published>
+    <link rel="alternate" href="https://example.org/late-11"/></entry>
+  <entry><id>tag:qiita.com,2012:Public::AdventCalendar::CalendarItem/12</id>
+    <title>Day 12</title><published>2026-12-12T00:00:00+09:00</published>
+    <link rel="alternate" href="https://example.org/day-12"/></entry>
+</feed>
